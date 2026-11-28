@@ -224,23 +224,29 @@
     return (h >>> 0).toString(16);
   }
 
-  function classifyTask(spot) {
+ function classifyTask(spot) {
     if (!spot) return 'other';
+    const title = String(spot.title || '').toLowerCase();
+    const text = `${title} ${spot.text || ''} ${spot.prompt || ''}`.toLowerCase();
+    if (/api\s*desk/.test(title)) return 'api_desk';
+    if (/food\s*stall|forecast/.test(title)) return 'food_stall';
+    if (/jigsaw|puzzle\s*table/.test(title)) return 'jigsaw';
+    if (/chess|fen\b|checkmate|mate\s+in\s+\d/.test(text)) return 'chess';
+    if (/sign\s*language|selfie|video|sing|compose|audio|melody|instrument/.test(text)) return 'multimodal';
     if (spot.lab) return 'lab';
-    if (spot.forensics) return 'forensics';
+    if (spot.forensics || /debrief|observatory/.test(title)) return 'forensics';
     const verbs = spot.verbs || [];
     if (verbs.includes('link') && !verbs.includes('answer')) return 'external';
-    const text = `${spot.title || ''} ${spot.text || ''} ${spot.prompt || ''}`.toLowerCase();
-    if (/\b(api|endpoint|http|curl|bearer|header|status\s*code|webhook|rest|graphql|post\s+\/)\b/.test(text)) return 'api_investigation';
-    if (/\b(ip|cidr|subnet|dns|tcp|udp|port|packet|latency|routing|http|tls|ssl|mac\s*address)\b/.test(text)) return 'networking';
-    if (/\b(bug|debug|traceback|exception|stack\s*trace|off-by-one|failing\s*test|faulty|fix\s+the)\b/.test(text)) return 'debugging';
-    if (/\b(csv|json|dataframe|pandas|sql|table|mean|median|std|correlation|regression|forecast|dataset|rows?|columns?)\b/.test(text)) return 'data_analysis';
-    if (/\b(python|javascript|function|algorithm|regex|base64|hex|hash|sha-?256|cipher|code|script|loop)\b/.test(text)) return 'programming';
-    if (/\b(sum|total|percent|ratio|probability|average|calculate|compute|multiply|divide|interest|equation)\b/.test(text) || spot.answer_type === 'number') return 'arithmetic';
-    if (/\b(logic|puzzle|deduce|clue|true|false|liar|sequence|pattern|riddle|who\s+is)\b/.test(text)) return 'logical_reasoning';
+    if (/\b(infer|inference|deduce|hypothesis|bayes|probability|clue|consistent\s+with|must\s+be\s+true)\b/.test(text)) return 'inference';
+    if (/\b(api|endpoint|http|curl|bearer|header|status\s*code|webhook|rest|post\s+\/)\b/.test(text)) return 'api_investigation';
+    if (/\b(ip|cidr|subnet|dns|tcp|udp|port|packet|latency|routing|tls|ssl)\b/.test(text)) return 'networking';
+    if (/\b(bug|debug|traceback|exception|off-by-one|failing\s*test|faulty)\b/.test(text)) return 'debugging';
+    if (/\b(csv|json|dataframe|pandas|sql|table|mean|median|std|correlation|regression|dataset)\b/.test(text)) return 'data_analysis';
+    if (/\b(python|javascript|function|algorithm|regex|base64|hex|hash|sha-?256|cipher|code)\b/.test(text)) return 'programming';
+    if (/\b(sum|total|percent|ratio|average|calculate|compute|multiply|divide|equation)\b/.test(text) || spot.answer_type === 'number') return 'arithmetic';
+    if (/\b(logic|puzzle|true|false|liar|sequence|pattern|riddle)\b/.test(text)) return 'logical_reasoning';
     return 'other';
   }
-
   function normalizeStatus(rawStatus, attempts = 0) {
     if (rawStatus === 'solved' || rawStatus === 'completed') return 'completed';
     if (rawStatus === 'failed' || rawStatus === 'locked') return 'failed';
@@ -702,7 +708,7 @@
     return false;
   }
 
-  async function callAgenticAI(spot, retryFeedback = '', { preferSecondary = false, prevCode = '' } = {}) {
+ async function callAgenticAI(spot, retryFeedback = '', { preferSecondary = false, prevCode = '' } = {}) {
     const cfg = CP.ai;
     if (!cfg.apiKey) throw new Error('Set your AI Pipe / OpenRouter / OpenAI API key in the Solve tab first.');
 
@@ -713,20 +719,24 @@
     const extraFields = buildSpotPayloadForAI(spot);
     const category = classifyTask(spot);
 
+    const categoryRules = {
+      inference: 'INFERENCE MODE: Enumerate all valid hypotheses/assignments in JS, filter by EVERY constraint in SPOT & INTEL, verify uniqueness, and return the exact deduced answer.',
+      chess: 'CHESS MODE: Parse the exact FEN/board/move list from SPOT in JS, generate legal moves, check tactical motifs (mate, fork, pin, skewer), and return the exact move notation requested (UCI or SAN).',
+      forensics: 'FORENSICS MODE: Cross-reference SPOT.questions with INTEL.rooms, INTEL.spots (decoded base64 & HTTP headers). Output one answer per line in exact order.',
+    }[category] || '';
+
     const systemPrompt = [
       'You are an ultra-accurate solver for the IIT Madras TDS ROE Maze. Tasks have strictly LIMITED TRIES — never invent missing data.',
       'Runtime variables `SPOT` (full task object) and `INTEL` (recorded maze rooms/observatories/sensors) are passed directly into your `<CODE>` async JS function.',
       'ALWAYS use `SPOT` and `INTEL` directly in JS instead of manually re-typing numbers, tables, CSVs, JSONs, or strings.',
+      categoryRules,
       'Respond using ONLY these XML tags:',
-      '<CODE>',
-      '// REQUIRED for math, counting, date/time, CSV/JSON/table parsing, regex, hash, cipher, forensics, or logic.',
-      '// Include a quick self-check/assertion on any worked example when available, then `return <exact_answer>;`.',
-      '</CODE>',
+      '<CODE>// Compute & verify in JS using SPOT and INTEL, then `return <exact_answer>;`</CODE>',
       '<ANSWER>exact final answer matching answer_type (no units/prose/markdown; for forensics, one answer per line)</ANSWER>',
       '<EXPLANATION>1-2 concise sentences explaining how the answer was derived and verified.</EXPLANATION>',
       '<CONFIDENCE>0.95</CONFIDENCE>',
-      'If critical data is genuinely missing from SPOT and INTEL, set CONFIDENCE below 0.4 and explain what is missing.',
-    ].join('\n');
+      'If critical data is missing from SPOT and INTEL, set CONFIDENCE below 0.4 and explain what is missing.',
+    ].filter(Boolean).join('\n');
 
     const userPrompt = [
       `Title: ${spot.title || ''}${spot.level ? ` (Level ${spot.level})` : ''} | Category: ${category}`,
@@ -1599,6 +1609,7 @@
     const startKey = keyOf(S.me.x, S.me.y);
     const ledgerById = new Map((S.ledger || []).map((l) => [l.id, l]));
     const nowServer = Date.now() + (S.offset || 0);
+    const leftMin = S.clock?.ends_at ? Math.max(0, (S.clock.ends_at - nowServer) / 60000) : 45;
     const list = [];
 
     for (const o of S.objs.values()) {
@@ -1616,6 +1627,7 @@
       const d = walled ? 9999 : useDist.get(k);
       const solves = o.solves ?? rec.solves ?? 0;
       const marks = led?.max ?? rec.marks ?? 2;
+      const level = led?.level || o.level || 1;
       const path = walled ? (near?.path || null) : buildPath(usePrev, startKey, k);
       const steps = walled ? (near?.steps ?? 999) : (path ? path.length - 1 : d);
       const walkSec = Math.round((steps * (S.stepMs || 180)) / 100) / 10;
@@ -1626,18 +1638,29 @@
       const isTeam = Boolean(rec.isTeam);
       const conf = rec.confidence ?? 0.75;
 
-      // Higher ROI score = better priority (marks per minute adjusted for ease, tries, team, cooldown)
+      // ROI + Maze Rules:
+      // 1. Early-start boost: API desk (15m runner) & Food stall (high marks + free check) jump to #1 early.
+      // 2. Diversity bonus: Level 1 of a new task kind pays better than Level 2+ (3x cap rule).
+      // 3. Observatory guard: De-prioritize Debrief if Observatory intel hasn't been captured yet.
+      let strategicBonus = 0;
+      if (taskType === 'api_desk' && leftMin > 16) strategicBonus += 40;
+      if (taskType === 'food_stall' && leftMin > 12) strategicBonus += 25;
+      if (taskType === 'lab' && leftMin > 10) strategicBonus += 10;
+      if (level === 1 && !led?.earned) strategicBonus += 4;
+      if (level >= 2) strategicBonus -= (level - 1) * 1.5;
+      if (/debrief/i.test(led?.title || rec.title || '') && CP.intel.spots.size === 0) strategicBonus -= 30;
+
       const roi = (marks / Math.max(10, estTotalSec)) * 60;
       const easeBonus = Math.min(2.5, solves * 0.25);
       const triesPenalty = triesLeft === 1 ? -0.6 : 0;
       const teamPenalty = isTeam ? -1.5 : 0;
       const cooldownPenalty = onCooldown ? -50 : 0;
       const walledPenalty = walled ? -100 : 0;
-      const priorityScore = roi * (0.6 + 0.4 * conf) + easeBonus + (o.reward ? 0.8 : 0) + triesPenalty + teamPenalty + cooldownPenalty + walledPenalty;
+      const priorityScore = roi * (0.6 + 0.4 * conf) + easeBonus + strategicBonus + (o.reward ? 0.8 : 0) + triesPenalty + teamPenalty + cooldownPenalty + walledPenalty;
 
       list.push({
         id: o.id, x: o.x, y: o.y, steps, cost: d, sec: walkSec, estTotalSec: Math.round(estTotalSec),
-        solves, marks, level: led?.level || o.level || null,
+        solves, marks, level,
         title: led?.title || rec.title || `Task (${o.x},${o.y})`,
         room: regionNameAt(S, o.x, o.y),
         taskType, isTeam, triesLeft, walled, nearCoord: near?.coord || null,
