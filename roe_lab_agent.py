@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-TDS ROE Maze Universal Lab Agent v5.0 (Dual-Mode: Batch + Interactive Investigation · Zero Dependencies)
+TDS ROE Maze Universal Lab Agent v5.1 (Batch + Interactive + API Desk · Zero Dependencies)
 
-Upgrades in v5.0:
-  - Strict pre-submission payload validation (blocks NaN/Infinity, empty payloads, and schema mismatches).
-  - Resilient HTTP client supporting GET/POST, bounded timeout/network retries, and clear diagnostics.
-  - Persistent token-safe investigation state saved to `.roe_lab_state.json` (never logs or saves tokens).
-  - Expanded self-test suite (`python roe_lab_agent.py --test`).
+Features:
+- Mode A (Batch): Auto-probes /check schema, validates JSON locally (blocks NaN/Infinity),
+  prunes invalid tests for free, and protects net marks.
+- Mode B (Interactive): Auto-detects custom endpoints (e.g. /investigate), runs multi-step
+  Python + live API() loop with persistent STATE, and submits SUBMIT_PAYLOAD.
+- Mode C (--api-desk): 15-minute background worker for continuous API Desk requests.
+- Persistent token-safe state saved to `.roe_lab_state.json` (never logs or saves tokens).
 """
 
 from __future__ import annotations
@@ -91,7 +93,7 @@ def http_json(
 
     headers = {
         "Content-Type": "application/json",
-        "User-Agent": "ROE-Universal-Lab-Agent/5.0",
+        "User-Agent": "ROE-Universal-Lab-Agent/5.1",
     }
     if bearer:
         headers["Authorization"] = f"Bearer {bearer.strip()}"
@@ -287,7 +289,7 @@ def solve_interactive_lab(
     t0 = t0 or time.time()
     files_obj = discover_files_dict(task_data)
     alt_ep = probe_info.get("alt_endpoint")
-    print(f"[Lab Agent v5] Interactive Mode (endpoint hint: /{alt_ep or 'custom'}, max {max_steps} steps)...")
+    print(f"[Lab Agent v5.1] Interactive Mode (endpoint hint: /{alt_ep or 'custom'}, max {max_steps} steps)...")
 
     history: List[str] = []
     api_log: List[Dict[str, Any]] = []
@@ -307,12 +309,12 @@ def solve_interactive_lab(
             except TypeError:
                 st, resp = http_fn(url, body if body is not None else {}, ticket)
             api_log.append({"endpoint": ep, "method": method, "body": body, "status": st, "response": resp})
-            print(f"[Lab Agent v5]   API {method} /{ep.lstrip('/')} -> HTTP {st} | {str(resp)[:150]}")
+            print(f"[Lab Agent v5.1]   API {method} /{ep.lstrip('/')} -> HTTP {st} | {str(resp)[:150]}")
             return {"status": st, "ok": 200 <= st < 300, "data": resp}
         return API
 
     for step in range(1, max_steps + 1):
-        print(f"[Lab Agent v5] Interactive step {step}/{max_steps}...")
+        print(f"[Lab Agent v5.1] Interactive step {step}/{max_steps}...")
         sys_prompt = (
             "You are an autonomous incident-response and forensics Python 3 agent for TDS ROE Maze Interactive Labs.\n"
             "Available globals: `TASK`, `FILES`, `STATE` (persistent dict), `API(endpoint, body=None, method='POST')`.\n"
@@ -358,7 +360,7 @@ def solve_interactive_lab(
                 history.append(f"Step {step} LOCAL VALIDATION FAILED (0 API cost): {err_v}")
                 continue
             st_s, sub_resp = http_fn(f"{base}/submit", sub_payload, ticket)
-            print(f"[Lab Agent v5] POST /submit -> HTTP {st_s} | {str(sub_resp)[:240]}")
+            print(f"[Lab Agent v5.1] POST /submit -> HTTP {st_s} | {str(sub_resp)[:240]}")
             save_safe_state(base, {"mode": "interactive", "steps": step, "submit_status": st_s})
             if 200 <= st_s < 300:
                 return {"submitted": True, "mode": "interactive", "route": used_route, "steps": step, "seconds": round(time.time() - t0, 1), "submit_response": sub_resp}
@@ -384,7 +386,7 @@ def solve_any_lab(
 ) -> Dict[str, Any]:
     t0 = time.time()
     base = base_url.rstrip("/")
-    print(f"\n[Lab Agent v5] 1/4 POST {base}/task ...")
+    print(f"\n[Lab Agent v5.1] 1/4 POST {base}/task ...")
     st_t, task_data = http_fn(f"{base}/task", {}, ticket)
     if not (200 <= st_t < 300):
         raise RuntimeError(diagnose_http_error(st_t, task_data, f"{base}/task"))
@@ -404,14 +406,16 @@ def solve_any_lab(
     files_obj = discover_files_dict(task_data)
 
     for attempt in range(1, max_attempts + 1):
-        print(f"[Lab Agent v5] 2/4 Generating & locally validating solver (attempt {attempt}/{max_attempts})...")
+        print(f"[Lab Agent v5.1] 2/4 Generating & locally validating solver (attempt {attempt}/{max_attempts})...")
         sys_prompt = (
             "You are a fast, ultra-accurate Python 3 problem-solving agent for TDS ROE Maze Lab APIs.\n"
             "Globals: `TASK` and `FILES`. Return ONLY `<CODE>...</CODE>` (stdlib only) assigning `PAYLOAD = {...}`.\n"
             "1. Read all rules/constraints in `TASK` and `assert` your reference function on any examples.\n"
             "2. Never output NaN/Infinity; round floats cleanly.\n"
             "3. For test-generation labs: pack diverse boundary/off-by-one/tier-transition tests up to `max_tests`.\n"
-            "4. For forecasting/optimization labs: use holdout validation locally (0% check cost) and optimize for the exact objective."
+            "4. For forecasting/optimization labs (e.g. Food stall): account for right-censored demand on stockout rows (sold==prepared), "
+            "order at the Newsvendor critical fractile q* = unit_margin / (unit_margin + waste_cost), enforce slot capacities, "
+            "and use local holdout validation (0% check cost)."
         )
         usr_prompt = (
             f"Lab API Base: {base}\n"
@@ -438,14 +442,14 @@ def solve_any_lab(
                 raise ValueError(err_v)
         except Exception:
             feedback = f"Local Python/validation error (0% check cost):\n{traceback.format_exc()[-1400:]}"
-            print(f"[Lab Agent v5]   Local validation caught error on attempt {attempt} (0% cost), retrying...")
+            print(f"[Lab Agent v5.1]   Local validation caught error on attempt {attempt} (0% cost), retrying...")
             continue
 
         st_c, chk_resp = http_fn(f"{base}/check", payload, ticket)
         q = extract_quality(chk_resp)
         fb = chk_resp.get("feedback") if isinstance(chk_resp, dict) and isinstance(chk_resp.get("feedback"), dict) else {}
         chk_meta = chk_resp.get("checks") if isinstance(chk_resp, dict) and isinstance(chk_resp.get("checks"), dict) else {}
-        print(f"[Lab Agent v5] 3/4 POST /check -> HTTP {st_c} | quality={q} | {str(chk_resp)[:200]}")
+        print(f"[Lab Agent v5.1] 3/4 POST /check -> HTTP {st_c} | quality={q} | {str(chk_resp)[:200]}")
         save_safe_state(base, {"mode": "batch", "attempt": attempt, "quality": q, "status": st_c})
 
         if st_c in (404, 405) or (isinstance(chk_resp, dict) and str(chk_resp.get("error", "")).lower() == "bad_action"):
@@ -493,6 +497,76 @@ def solve_any_lab(
     return {"submitted": False, "attempts": max_attempts, "best_quality": best_quality, "last_feedback": feedback}
 
 
+def run_api_desk_worker(
+    base_url: str,
+    ticket: str,
+    aipipe_token: str,
+    model: str = "gpt-4.1",
+    duration_sec: int = 930,
+    poll_interval: float = 4.0,
+    http_fn=http_json,
+    llm_fn=request_aipipe_llm,
+) -> None:
+    """
+    Long-running background worker for API Desk (15-minute stream).
+    Polls /task, solves each incoming request with Python + AI Pipe,
+    validates JSON, and submits continuously until time expires or server signals completion.
+    """
+    base = base_url.rstrip("/")
+    deadline = time.time() + duration_sec
+    solved_ids = set()
+    print(f"[API Desk Worker] Started for {base} (running up to {duration_sec // 60}m)...")
+
+    while time.time() < deadline:
+        st, task_data = http_fn(f"{base}/task", {}, ticket)
+        if not (200 <= st < 300):
+            print(f"[API Desk Worker] {diagnose_http_error(st, task_data, f'{base}/task')}")
+            if st in (401, 403, 410):
+                break
+            time.sleep(poll_interval)
+            continue
+
+        if isinstance(task_data, dict) and (task_data.get("done") or task_data.get("finished")):
+            print("[API Desk Worker] Server signaled completion!")
+            break
+
+        req_id = (
+            str(task_data.get("id") or task_data.get("request_id") or hash(json.dumps(task_data, sort_keys=True)))
+            if isinstance(task_data, dict)
+            else str(time.time())
+        )
+        if req_id in solved_ids:
+            time.sleep(poll_interval)
+            continue
+
+        try:
+            sys_p = (
+                "You are an ultra-fast Python 3 worker answering live API Desk requests. "
+                "Return ONLY `<CODE>...</CODE>` (stdlib only) assigning `PAYLOAD = {...}` matching the response schema in `TASK`."
+            )
+            usr_p = f"TASK:\n{smart_preview(task_data, 12000)}"
+            llm_text, route = llm_fn(sys_p, usr_p, aipipe_token, model)
+            code = extract_code_block(llm_text)
+            if not code:
+                time.sleep(poll_interval)
+                continue
+            ns: Dict[str, Any] = {"TASK": task_data, "FILES": discover_files_dict(task_data)}
+            exec(compile(code, "<api_desk>", "exec"), ns, ns)
+            ok_v, payload, err_v = validate_payload(ns.get("PAYLOAD"))
+            if not ok_v:
+                print(f"[API Desk Worker] Skipped invalid payload: {err_v}")
+                time.sleep(poll_interval)
+                continue
+            st_s, sub_resp = http_fn(f"{base}/submit", payload, ticket)
+            print(f"[API Desk Worker] req={req_id[:12]} via {route} -> HTTP {st_s} | {str(sub_resp)[:180]}")
+            if 200 <= st_s < 300:
+                solved_ids.add(req_id)
+        except Exception as e:
+            print(f"[API Desk Worker] Error on req={req_id[:12]}: {e}")
+
+        time.sleep(poll_interval)
+
+
 def parse_any_lab_input(raw: str) -> Tuple[str, str]:
     url_m = re.search(r"https?://[^\s'\"]+/maze/api/lab/[a-z0-9_-]+", raw, re.IGNORECASE)
     tok_m = re.search(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", raw)
@@ -503,7 +577,7 @@ def parse_any_lab_input(raw: str) -> Tuple[str, str]:
 
 def interactive_loop(aipipe_token: str, model: str, max_attempts: int) -> None:
     print("=" * 68)
-    print("  TDS ROE Maze — Universal Lab Agent v5.0 (Batch + Interactive)")
+    print("  TDS ROE Maze — Universal Lab Agent v5.1 (Batch + Interactive)")
     print("=" * 68)
     print("Paste ANY lab's example curl command and press Enter (type 'quit' to exit).\n")
     while True:
@@ -527,7 +601,7 @@ def interactive_loop(aipipe_token: str, model: str, max_attempts: int) -> None:
 def run_self_tests() -> None:
     # 1. Payload validation (NaN rejection + wrapper key)
     ok_nan, _, err_nan = validate_payload({"x": float("nan")})
-    assert not ok_nan and "NaN" in err_nan or "JSON" in err_nan
+    assert not ok_nan and ("NaN" in err_nan or "JSON" in err_nan)
     ok_wrap, wrapped, _ = validate_payload([{"a": 1}], inferred_key="plan")
     assert ok_wrap and wrapped == {"plan": [{"a": 1}]}
 
@@ -584,11 +658,11 @@ def run_self_tests() -> None:
     assert "expired" in diagnose_http_error(401, {}, "/task").lower()
     assert "Network/Timeout" in diagnose_http_error(0, "timed out", "/task")
 
-    print("ALL roe_lab_agent.py v5.0 TESTS PASSED! (Validation + Batch + Interactive + Error Diagnostics)")
+    print("ALL roe_lab_agent.py v5.1 TESTS PASSED! (Validation + Batch + Interactive + Error Diagnostics)")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="TDS ROE Maze Universal Lab Agent v5.0")
+    ap = argparse.ArgumentParser(description="TDS ROE Maze Universal Lab Agent v5.1")
     ap.add_argument("--base", help="Lab API base URL")
     ap.add_argument("--ticket", help="Bearer ticket JWT")
     ap.add_argument("--curl", help="Full example curl command from any lab page")
@@ -597,6 +671,7 @@ def main() -> None:
     ap.add_argument("--model", default="gpt-4.1", help="Primary AI Pipe model")
     ap.add_argument("--attempts", type=int, default=2, help="Max /check attempts in batch mode")
     ap.add_argument("--test", action="store_true", help="Run built-in self-test suite")
+    ap.add_argument("--api-desk", action="store_true", help="Run 15-minute background worker for API Desk")
     args = ap.parse_args()
 
     if args.test:
@@ -606,6 +681,11 @@ def main() -> None:
     token = args.aipipe_token.strip() or input("Paste your AI Pipe token (from https://aipipe.org/login): ").strip()
     if not token:
         sys.exit("AI Pipe token is required.")
+
+    if args.api_desk and (args.curl or (args.base and args.ticket)):
+        base, ticket = parse_any_lab_input(args.curl) if args.curl else (args.base, args.ticket)
+        run_api_desk_worker(base, ticket, token, model=args.model)
+        return
 
     if args.curl or (args.base and args.ticket):
         base, ticket = parse_any_lab_input(args.curl) if args.curl else (args.base, args.ticket)
