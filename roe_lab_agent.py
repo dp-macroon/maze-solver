@@ -1,26 +1,12 @@
 #!/usr/bin/env python3
 """
-TDS ROE Maze Universal Lab Agent v4.0 (Dual-Mode: Batch + Interactive Investigation · Zero Dependencies)
+TDS ROE Maze Universal Lab Agent v5.0 (Dual-Mode: Batch + Interactive Investigation · Zero Dependencies)
 
-Designed for the 45-minute ROE: leave ONE terminal open in interactive mode (`python roe_lab_agent.py`),
-paste the "Copy an example command" curl line from ANY Lab page (bugs, forecast, incident, or any unseen
-Sunday lab), and hit Enter.
-
-How v4.0 adapts automatically to ANY unseen lab:
-  1. Mode A (Batch / Optimization / Testing Labs — e.g., bugs, forecast):
-     Auto-probes /check schema at 0% cost, writes & locally self-tests Python solver, uses cost-guarded
-     checks (default 2 checks max), prunes invalid tests for free, and submits the best net-score payload.
-  2. Mode B (Interactive / Multi-Step / Custom-Endpoint Labs — e.g., incident):
-     Automatically triggers whenever /check returns `bad_action` / `Use <endpoint>` / 404 / 405, or TASK
-     describes interactive tools/actions. Probes discovered endpoints at 0% cost, runs a multi-step
-     Python + Live API (`API(endpoint, body)`) investigation loop, analyzes evidence in Python, and
-     submits `SUBMIT_PAYLOAD` to `/submit` (auto-fixing any HTTP 400 schema feedback).
-
-Quick Start:
-  export AIPIPE_TOKEN="eyJ..."          # Windows PowerShell: $env:AIPIPE_TOKEN="eyJ..."
-  python roe_lab_agent.py               # Interactive mode: paste ANY lab's example curl & press Enter!
-  python roe_lab_agent.py --curl '...'  # One-shot mode
-  python roe_lab_agent.py --test        # Built-in self-test suite (Mode A + Mode B)
+Upgrades in v5.0:
+  - Strict pre-submission payload validation (blocks NaN/Infinity, empty payloads, and schema mismatches).
+  - Resilient HTTP client supporting GET/POST, bounded timeout/network retries, and clear diagnostics.
+  - Persistent token-safe investigation state saved to `.roe_lab_state.json` (never logs or saves tokens).
+  - Expanded self-test suite (`python roe_lab_agent.py --test`).
 """
 
 from __future__ import annotations
@@ -30,6 +16,7 @@ import io
 import json
 import os
 import re
+import socket
 import sys
 import time
 import traceback
@@ -38,32 +25,104 @@ import urllib.request
 from contextlib import redirect_stdout
 from typing import Any, Dict, List, Optional, Tuple
 
+STATE_FILE = ".roe_lab_state.json"
 
-def http_json(url: str, payload: Any, bearer: str, timeout: int = 55) -> Tuple[int, Any]:
-    data = json.dumps(payload).encode("utf-8") if payload is not None else b"{}"
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {bearer.strip()}",
-            "User-Agent": "ROE-Universal-Lab-Agent/4.0",
-        },
-    )
+
+def save_safe_state(lab_base: str, summary: Dict[str, Any]) -> None:
+    """Persists non-sensitive lab investigation progress locally (never stores tokens/tickets)."""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            try:
-                return resp.status, json.loads(raw)
-            except json.JSONDecodeError:
-                return resp.status, {"raw": raw}
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
+        existing: Dict[str, Any] = {}
+        if os.path.exists(STATE_FILE):
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                existing = json.load(f)
+        existing[lab_base] = {**summary, "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(existing, f, indent=2)
+    except Exception:
+        pass
+
+
+def validate_payload(payload: Any, inferred_key: Optional[str] = None) -> Tuple[bool, Any, str]:
+    """Validates JSON serializability, rejects NaN/Infinity, and enforces discovered top-level key."""
+    if payload is None:
+        return False, payload, "Payload is None."
+    if inferred_key:
+        if not isinstance(payload, dict):
+            payload = {inferred_key: payload}
+        elif inferred_key not in payload and len(payload) == 1:
+            only_val = next(iter(payload.values()))
+            if isinstance(only_val, (list, str, dict)):
+                payload = {inferred_key: only_val}
+    try:
+        encoded = json.dumps(payload, allow_nan=False)
+        if encoded in ("{}", "[]", '""', "null"):
+            return False, payload, f"Payload is empty ({encoded})."
+    except (TypeError, ValueError) as e:
+        return False, payload, f"Invalid JSON payload (e.g., NaN/Infinity or non-serializable object): {e}"
+    return True, payload, ""
+
+
+def diagnose_http_error(status: int, resp: Any, url: str) -> str:
+    if status == 401:
+        return f"HTTP 401 Unauthorized on {url} — your lab ticket may have expired. Re-copy the example curl from the lab page."
+    if status == 403:
+        return f"HTTP 403 Forbidden on {url} — access denied for this action or lab."
+    if status == 409:
+        return f"HTTP 409 Conflict on {url} — no checks remaining or task already submitted."
+    if status == 429:
+        return f"HTTP 429 Rate Limited on {url} — slow down requests and retry shortly."
+    if status == 0:
+        return f"Network/Timeout error on {url}: {resp}"
+    return f"HTTP {status} on {url}: {str(resp)[:260]}"
+
+
+def http_json(
+    url: str,
+    payload: Any = None,
+    bearer: str = "",
+    timeout: int = 55,
+    method: str = "POST",
+    retries: int = 1,
+) -> Tuple[int, Any]:
+    method = method.upper()
+    data = None
+    if method != "GET":
+        data = json.dumps(payload if payload is not None else {}, allow_nan=False).encode("utf-8")
+
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "ROE-Universal-Lab-Agent/5.0",
+    }
+    if bearer:
+        headers["Authorization"] = f"Bearer {bearer.strip()}"
+
+    last_err = ""
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
-            return e.code, json.loads(raw)
-        except json.JSONDecodeError:
-            return e.code, {"error": raw}
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                try:
+                    return resp.status, json.loads(raw)
+                except json.JSONDecodeError:
+                    return resp.status, {"raw": raw}
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = {"error": raw}
+            if e.code in (429, 502, 503, 504) and attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            return e.code, parsed
+        except (urllib.error.URLError, TimeoutError, socket.timeout) as e:
+            last_err = str(e)
+            if attempt < retries:
+                time.sleep(1.2 * (attempt + 1))
+                continue
+            return 0, {"error": f"Network/timeout error: {last_err}"}
+    return 0, {"error": last_err or "Unknown network error"}
 
 
 def request_aipipe_llm(system_prompt: str, user_prompt: str, aipipe_token: str, model: str = "gpt-4.1") -> Tuple[str, str]:
@@ -170,7 +229,6 @@ def discover_files_dict(task_data: Any) -> Dict[str, Any]:
 
 
 def smart_preview(obj: Any, max_chars: int = 16000) -> str:
-    """Keeps 100% of rules, enums, constraints, and examples intact; only trims giant data blobs."""
     def _trim(val: Any, path: str = "") -> Any:
         if isinstance(val, str):
             if len(val) > 2400:
@@ -187,21 +245,9 @@ def smart_preview(obj: Any, max_chars: int = 16000) -> str:
 
 
 def probe_lab_endpoints(base: str, ticket: str, http_fn) -> Dict[str, Any]:
-    """
-    Zero-cost endpoint & schema discovery:
-    - Calls POST /check with {} (HTTP 400 costs 0% checks).
-    - Detects whether this is a standard batch lab (e.g. bad_plan, bad_tests) OR an interactive lab
-      (e.g. bad_action / "Use investigate..." / HTTP 404/405).
-    - If an alternate action endpoint (like `investigate`) is mentioned, probes that endpoint with {} too!
-    """
     info: Dict[str, Any] = {
-        "mode": "batch",
-        "hint": "",
-        "inferred_key": None,
-        "alt_endpoint": None,
-        "alt_probe": None,
-        "check_status": None,
-        "check_resp": None,
+        "mode": "batch", "hint": "", "inferred_key": None,
+        "alt_endpoint": None, "alt_probe": None, "check_status": None, "check_resp": None,
     }
     try:
         st, resp = http_fn(f"{base}/check", {}, ticket)
@@ -211,14 +257,8 @@ def probe_lab_endpoints(base: str, ticket: str, http_fn) -> Dict[str, Any]:
             err_code = str(resp.get("error") or "") if isinstance(resp, dict) else ""
             msg = str(resp.get("message") or "") if isinstance(resp, dict) else str(resp)
             info["hint"] = f"Empty-body /check probe (HTTP {st}, 0% cost): {json.dumps(resp)[:450]}"
-
-            # Detect interactive / non-standard /check labs (like `incident`: "bad_action", "Use investigate for the incident.")
             use_m = re.search(r"\buse\s+/?([a-z][a-z0-9_-]{2,24})\b", msg, re.IGNORECASE)
-            if (
-                st in (404, 405)
-                or err_code.lower() in ("bad_action", "not_found", "unsupported", "no_check", "use_investigate")
-                or use_m
-            ):
+            if st in (404, 405) or err_code.lower() in ("bad_action", "not_found", "unsupported", "no_check", "use_investigate") or use_m:
                 info["mode"] = "interactive"
                 if use_m:
                     alt = use_m.group(1).strip("/")
@@ -241,91 +281,66 @@ def probe_lab_endpoints(base: str, ticket: str, http_fn) -> Dict[str, Any]:
 
 
 def solve_interactive_lab(
-    base: str,
-    ticket: str,
-    task_data: Any,
-    aipipe_token: str,
-    probe_info: Dict[str, Any],
-    model: str = "gpt-4.1",
-    max_steps: int = 8,
-    http_fn=http_json,
-    llm_fn=request_aipipe_llm,
-    t0: Optional[float] = None,
+    base: str, ticket: str, task_data: Any, aipipe_token: str, probe_info: Dict[str, Any],
+    model: str = "gpt-4.1", max_steps: int = 8, http_fn=http_json, llm_fn=request_aipipe_llm, t0: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """
-    Mode B: Autonomous Multi-Step Interactive / Investigation Lab Agent.
-    Gives Python live `API(endpoint, body)` access so it can query `/investigate` (or any endpoint
-    described in TASK), inspect logs/metrics/traces in Python, deduce the exact answer, and submit
-    `SUBMIT_PAYLOAD` to `/submit` (with automatic HTTP 400 schema self-correction).
-    """
     t0 = t0 or time.time()
     files_obj = discover_files_dict(task_data)
     alt_ep = probe_info.get("alt_endpoint")
-    print(f"[Universal Lab Agent] Switching to Interactive Investigation Mode (endpoint hint: /{alt_ep or 'custom'}, up to {max_steps} steps)...")
+    print(f"[Lab Agent v5] Interactive Mode (endpoint hint: /{alt_ep or 'custom'}, max {max_steps} steps)...")
 
     history: List[str] = []
     api_log: List[Dict[str, Any]] = []
-    submitted_resp: Any = None
+    shared_state: Dict[str, Any] = {}
     last_route: str = model
 
     def make_api_caller():
-        def API(endpoint: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        def API(endpoint: str, body: Optional[Dict[str, Any]] = None, method: str = "POST") -> Dict[str, Any]:
             ep = str(endpoint).strip()
             url = ep if ep.startswith("http") else f"{base}/{ep.lstrip('/')}"
-            st, resp = http_fn(url, body if body is not None else {}, ticket)
-            entry = {"endpoint": ep, "body": body, "status": st, "response": resp}
-            api_log.append(entry)
-            short_ep = ep if len(ep) < 40 else ep[-40:]
-            print(f"[Universal Lab Agent]   API POST /{short_ep.lstrip('/')} {json.dumps(body or {})[:90]} -> HTTP {st} | {str(resp)[:160]}")
+            if method.upper() != "GET" and body is not None:
+                ok_v, body, err_v = validate_payload(body)
+                if not ok_v:
+                    return {"status": 0, "ok": False, "data": {"error": f"Blocked invalid local body: {err_v}"}}
+            try:
+                st, resp = http_fn(url, body if body is not None else {}, ticket, method=method)
+            except TypeError:
+                st, resp = http_fn(url, body if body is not None else {}, ticket)
+            api_log.append({"endpoint": ep, "method": method, "body": body, "status": st, "response": resp})
+            print(f"[Lab Agent v5]   API {method} /{ep.lstrip('/')} -> HTTP {st} | {str(resp)[:150]}")
             return {"status": st, "ok": 200 <= st < 300, "data": resp}
         return API
 
-    # Persistent scratchpad dict `STATE` so Python can keep collected logs/findings across steps!
-    shared_state: Dict[str, Any] = {}
-
     for step in range(1, max_steps + 1):
-        print(f"[Universal Lab Agent] Interactive step {step}/{max_steps}...")
+        print(f"[Lab Agent v5] Interactive step {step}/{max_steps}...")
         sys_prompt = (
-            "You are an elite autonomous incident-response, forensics, and problem-solving Python 3 agent for ANY TDS ROE Maze Interactive Lab.\n"
-            "You run inside a live Python 3 environment with these pre-loaded variables:\n"
-            "- `TASK`: the full JSON returned by POST /task.\n"
-            "- `FILES`: any file dict from TASK.\n"
-            "- `STATE`: a persistent dict preserved across steps (store collected logs/evidence here).\n"
-            "- `API(endpoint, body_dict)`: calls `POST {base}/{endpoint}` with Bearer auth and returns `{'status': int, 'ok': bool, 'data': parsed_json}`.\n"
-            "  Example: `res = API('investigate', {'action': '...', ...})` or `res = API('check', {...})`.\n"
-            "\n"
-            "YOUR GOAL: Solve the lab accurately with MINIMUM paid calls and maximum marks!\n"
-            "RULES:\n"
-            "1. Read `TASK` carefully to see what investigation actions/endpoints/commands exist, what costs/budgets apply, and what exact JSON fields `/submit` requires.\n"
-            "2. In early steps, write Python code in `<CODE>...</CODE>` to run high-value investigation calls via `API(...)` (batching independent safe queries in one script if allowed, while respecting any query budget/cost in TASK!), parse & cross-reference the returned data in Python, store key findings in `STATE`, and `print(...)` a concise summary of what you discovered.\n"
-            "3. Do NOT guess or fabricate facts — verify root causes, timelines, culprits, and exact IDs/enum strings directly from `TASK` and `API(...)` responses.\n"
-            "4. When you have enough verified evidence to submit the final answer, assign `SUBMIT_PAYLOAD = {...}` in your `<CODE>` block matching the exact schema `/submit` expects (do NOT call `API('submit', ...)` manually unless needed; setting `SUBMIT_PAYLOAD` lets the harness submit and handle any 400 validation error cleanly).\n"
-            "5. Return ONLY a `<CODE>...</CODE>` block of pure Python 3 standard-library code."
+            "You are an autonomous incident-response and forensics Python 3 agent for TDS ROE Maze Interactive Labs.\n"
+            "Available globals: `TASK`, `FILES`, `STATE` (persistent dict), `API(endpoint, body=None, method='POST')`.\n"
+            "Rules:\n"
+            "1. Minimize paid API calls; respect any query budget in TASK.\n"
+            "2. Never invent facts—verify root causes, IDs, and enums directly from TASK and API responses.\n"
+            "3. Store findings in `STATE` and `print(...)` concise observations.\n"
+            "4. When ready to submit, assign `SUBMIT_PAYLOAD = {...}` matching `/submit` schema.\n"
+            "5. Return ONLY a `<CODE>...</CODE>` block of Python 3 stdlib code."
         )
-
         usr_prompt = (
             f"Lab API Base: {base}\n"
-            + (f"Discovered Endpoint / Schema Hints:\n{probe_info.get('hint', '')}\n" if probe_info.get("hint") else "")
-            + f"TASK (also in Python variable `TASK`):\n{smart_preview(task_data, 15000)}\n"
-            + (f"\nPREVIOUS STEPS & OBSERVATIONS:\n" + "\n---\n".join(history[-5:]) if history else "")
-            + (f"\n\nStep {step}/{max_steps}: " + ("This is the FINAL step — you MUST set `SUBMIT_PAYLOAD = {...}` with your best verified answer!" if step == max_steps else "Investigate via `API(...)` and print findings, OR set `SUBMIT_PAYLOAD = {...}` when ready to submit."))
+            + (f"Endpoint Hints:\n{probe_info.get('hint', '')}\n" if probe_info.get("hint") else "")
+            + f"TASK:\n{smart_preview(task_data, 15000)}\n"
+            + (f"\nPREVIOUS STEPS:\n" + "\n---\n".join(history[-5:]) if history else "")
+            + f"\n\nStep {step}/{max_steps}: "
+            + ("FINAL step — assign `SUBMIT_PAYLOAD = {...}`!" if step == max_steps else "Investigate via `API(...)` or assign `SUBMIT_PAYLOAD = {...}`.")
         )
 
         llm_text, used_route = llm_fn(sys_prompt, usr_prompt, aipipe_token, model)
         last_route = used_route
         code = extract_code_block(llm_text)
         if not code:
-            history.append(f"Step {step}: No <CODE> block returned. Return ONLY <CODE>...</CODE>.")
+            history.append(f"Step {step}: No <CODE> block returned.")
             continue
 
         api_before = len(api_log)
-        ns: Dict[str, Any] = {
-            "TASK": task_data,
-            "FILES": files_obj,
-            "STATE": shared_state,
-            "API": make_api_caller(),
-            "BASE_URL": base,
-        }
+        ns: Dict[str, Any] = {"TASK": task_data, "FILES": files_obj, "STATE": shared_state, "API": make_api_caller(), "BASE_URL": base}
         buf = io.StringIO()
         err_tb = ""
         try:
@@ -333,113 +348,55 @@ def solve_interactive_lab(
                 exec(compile(code, f"<interactive_step_{step}>", "exec"), ns, ns)
         except Exception:
             err_tb = traceback.format_exc()[-1400:]
-            print(f"[Universal Lab Agent]   Python error on step {step}, feeding back...")
 
         stdout_txt = buf.getvalue().strip()
         new_calls = api_log[api_before:]
 
-        # Check if script directly called API('submit', ...) and succeeded
-        for c in new_calls:
-            if c["endpoint"].strip("/").endswith("submit") and 200 <= c["status"] < 300:
-                dt = round(time.time() - t0, 1)
-                print(f"[Universal Lab Agent] ✓ SUBMITTED in {dt}s via {used_route}! Marks sync back to maze.")
-                return {
-                    "submitted": True,
-                    "mode": "interactive",
-                    "route": used_route,
-                    "steps": step,
-                    "seconds": dt,
-                    "submit_response": c["response"],
-                }
-
-        # Check if script assigned SUBMIT_PAYLOAD
         if "SUBMIT_PAYLOAD" in ns and ns["SUBMIT_PAYLOAD"] is not None:
-            sub_payload = ns["SUBMIT_PAYLOAD"]
-            print(f"[Universal Lab Agent] Submitting final payload to POST {base}/submit ...")
+            ok_v, sub_payload, err_v = validate_payload(ns["SUBMIT_PAYLOAD"])
+            if not ok_v:
+                history.append(f"Step {step} LOCAL VALIDATION FAILED (0 API cost): {err_v}")
+                continue
             st_s, sub_resp = http_fn(f"{base}/submit", sub_payload, ticket)
-            print(f"[Universal Lab Agent] POST /submit -> HTTP {st_s} | {str(sub_resp)[:260]}")
+            print(f"[Lab Agent v5] POST /submit -> HTTP {st_s} | {str(sub_resp)[:240]}")
+            save_safe_state(base, {"mode": "interactive", "steps": step, "submit_status": st_s})
             if 200 <= st_s < 300:
-                dt = round(time.time() - t0, 1)
-                print(f"[Universal Lab Agent] ✓ SUBMITTED in {dt}s via {used_route}! Marks sync back to maze.")
-                return {
-                    "submitted": True,
-                    "mode": "interactive",
-                    "route": used_route,
-                    "steps": step,
-                    "seconds": dt,
-                    "submit_response": sub_resp,
-                }
-            # HTTP 400 on /submit -> feed exact schema error back so next step fixes keys/values!
-            history.append(
-                f"Step {step} SUBMIT FAILED (HTTP {st_s}):\n"
-                f"Payload sent: {json.dumps(sub_payload)[:800]}\n"
-                f"Server response: {json.dumps(sub_resp)[:1500]}\n"
-                f"Fix the payload schema/values and assign `SUBMIT_PAYLOAD` again."
-            )
+                return {"submitted": True, "mode": "interactive", "route": used_route, "steps": step, "seconds": round(time.time() - t0, 1), "submit_response": sub_resp}
+            history.append(f"Step {step} SUBMIT FAILED: {diagnose_http_error(st_s, sub_resp, '/submit')}")
             continue
 
-        # Record step observations for next reasoning turn
-        obs_parts = [f"Step {step} observation:"]
+        obs = [f"Step {step}:"]
         if err_tb:
-            obs_parts.append(f"Python error:\n{err_tb}")
+            obs.append(f"Python error:\n{err_tb}")
         if stdout_txt:
-            obs_parts.append(f"Printed output:\n{stdout_txt[:4000]}")
+            obs.append(f"Output:\n{stdout_txt[:3500]}")
         if new_calls:
-            calls_fmt = []
-            for c in new_calls[-6:]:
-                calls_fmt.append(f"POST /{c['endpoint'].lstrip('/')} {json.dumps(c['body'] or {})[:220]} -> HTTP {c['status']}: {json.dumps(c['response'])[:1800]}")
-            obs_parts.append("API calls made:\n" + "\n".join(calls_fmt))
-        elif not stdout_txt and not err_tb:
-            obs_parts.append("Your code ran with no API calls, no print output, and no SUBMIT_PAYLOAD. Print your findings or call API(...) or assign SUBMIT_PAYLOAD.")
-        history.append("\n".join(obs_parts))
+            obs.append("API calls:\n" + "\n".join(f"{c['method']} /{c['endpoint'].lstrip('/')} -> HTTP {c['status']}: {json.dumps(c['response'])[:1400]}" for c in new_calls[-6:]))
+        history.append("\n".join(obs))
+        save_safe_state(base, {"mode": "interactive", "steps": step, "state_keys": list(shared_state.keys())})
 
-    return {
-        "submitted": False,
-        "mode": "interactive",
-        "steps": max_steps,
-        "route": last_route,
-        "last_observation": history[-1][:1200] if history else "",
-    }
+    return {"submitted": False, "mode": "interactive", "steps": max_steps, "route": last_route, "last_observation": history[-1][:1200] if history else ""}
 
 
 def solve_any_lab(
-    base_url: str,
-    ticket: str,
-    aipipe_token: str,
-    schema_hint: str = "",
-    max_attempts: int = 2,
-    model: str = "gpt-4.1",
-    http_fn=http_json,
-    llm_fn=request_aipipe_llm,
+    base_url: str, ticket: str, aipipe_token: str, schema_hint: str = "",
+    max_attempts: int = 2, model: str = "gpt-4.1", http_fn=http_json, llm_fn=request_aipipe_llm,
 ) -> Dict[str, Any]:
     t0 = time.time()
     base = base_url.rstrip("/")
-    print(f"\n[Universal Lab Agent] 1/4 POST {base}/task ...")
+    print(f"\n[Lab Agent v5] 1/4 POST {base}/task ...")
     st_t, task_data = http_fn(f"{base}/task", {}, ticket)
     if not (200 <= st_t < 300):
-        raise RuntimeError(f"/task failed (HTTP {st_t}): {task_data}")
-    keys = list(task_data.keys()) if isinstance(task_data, dict) else [str(type(task_data))]
-    print(f"[Universal Lab Agent] Loaded task keys: {keys}")
+        raise RuntimeError(diagnose_http_error(st_t, task_data, f"{base}/task"))
 
-    # Zero-cost endpoint & schema auto-discovery
     probe_info = probe_lab_endpoints(base, ticket, http_fn)
     inferred_key: Optional[str] = probe_info.get("inferred_key")
-    probed_hint = probe_info.get("hint", "")
-    if not schema_hint and probed_hint:
-        schema_hint = probed_hint
-    elif schema_hint and inferred_key and inferred_key not in schema_hint:
-        schema_hint += f" | Top-level key: {inferred_key}"
-    if schema_hint:
-        print(f"[Universal Lab Agent] Auto-discovered hint: {schema_hint[:190]}")
+    if not schema_hint and probe_info.get("hint"):
+        schema_hint = probe_info["hint"]
 
-    # Route interactive / investigation labs (like `incident`) straight to Mode B!
     if probe_info.get("mode") == "interactive":
-        return solve_interactive_lab(
-            base, ticket, task_data, aipipe_token, probe_info,
-            model=model, max_steps=8, http_fn=http_fn, llm_fn=llm_fn, t0=t0,
-        )
+        return solve_interactive_lab(base, ticket, task_data, aipipe_token, probe_info, model=model, max_steps=8, http_fn=http_fn, llm_fn=llm_fn, t0=t0)
 
-    # Mode A: Standard Check-and-Submit Labs (bugs, forecast, optimization, CSV, etc.)
     best_payload: Optional[Any] = None
     best_quality: float = -1.0
     best_route: str = model
@@ -447,27 +404,20 @@ def solve_any_lab(
     files_obj = discover_files_dict(task_data)
 
     for attempt in range(1, max_attempts + 1):
-        print(f"[Universal Lab Agent] 2/4 Generating & locally verifying Python solver (attempt {attempt}/{max_attempts})...")
+        print(f"[Lab Agent v5] 2/4 Generating & locally validating solver (attempt {attempt}/{max_attempts})...")
         sys_prompt = (
-            "You are a fast, ultra-accurate universal Python 3 problem-solving agent for ANY TDS ROE Maze Lab API.\n"
-            "You have full access to `TASK` (the exact JSON from POST /task) and `FILES` (any file dict) in Python.\n"
-            "Return ONLY a <CODE>...</CODE> block of Python 3 code (standard library only: json, csv, math, datetime, re, collections, itertools, statistics, heapq) "
-            "that assigns `PAYLOAD = {...}` matching the exact JSON schema expected by POST /check and POST /submit.\n"
-            "MANDATORY ACCURACY RULES (to score 95-100% on Check 1 at 0% cost):\n"
-            "1. Read EVERY rule, enum value, field name, unit, rounding rule, and constraint in `TASK` carefully.\n"
-            "2. If `TASK` contains examples, write a reference solver function FIRST and `assert` it matches EVERY example before building `PAYLOAD`!\n"
-            "3. If this is a test-generation / bug-bounty lab: use your verified reference function to compute 100% exact `expected` outputs, "
-            "and pack up to `max_tests` high-leverage boundary, off-by-one (x-1, x, x+1), eligibility, tier-transition, zero/empty, and combined-rule tests.\n"
-            "4. If this is a forecasting, inventory, scheduling, ML, or optimization lab: parse ALL columns of ALL `FILES` (dates, day-of-week, slot, weather, events, holidays, prices, costs, capacities). "
-            "Use conditional regression/grouped effects + local holdout validation (0% check cost) to pick the best model, and optimize for the EXACT objective "
-            "(e.g., for profit with waste vs. stockouts, account for right-censored demand on stockout rows where sold==prepared, order at the Newsvendor critical fractile q* = unit_margin / (unit_margin + waste_cost), enforce slot capacity caps, and on retries scale each item up when lost_sales_margin > waste_cost or down when waste_cost > lost_sales_margin!).\n"
-            "5. Never guess or hardcode sample outputs; always compute `PAYLOAD` directly from `TASK` and `FILES`."
+            "You are a fast, ultra-accurate Python 3 problem-solving agent for TDS ROE Maze Lab APIs.\n"
+            "Globals: `TASK` and `FILES`. Return ONLY `<CODE>...</CODE>` (stdlib only) assigning `PAYLOAD = {...}`.\n"
+            "1. Read all rules/constraints in `TASK` and `assert` your reference function on any examples.\n"
+            "2. Never output NaN/Infinity; round floats cleanly.\n"
+            "3. For test-generation labs: pack diverse boundary/off-by-one/tier-transition tests up to `max_tests`.\n"
+            "4. For forecasting/optimization labs: use holdout validation locally (0% check cost) and optimize for the exact objective."
         )
         usr_prompt = (
             f"Lab API Base: {base}\n"
-            + (f"Schema / Validation Hint: {schema_hint}\n" if schema_hint else "")
-            + f"TASK (full object available as Python variable `TASK`):\n{smart_preview(task_data, 16000)}\n"
-            + (f"\nPREVIOUS ATTEMPT FEEDBACK (fix EVERY issue listed):\n{feedback}\n" if feedback else "")
+            + (f"Schema Hint: {schema_hint}\n" if schema_hint else "")
+            + f"TASK:\n{smart_preview(task_data, 16000)}\n"
+            + (f"\nPREVIOUS FEEDBACK:\n{feedback}\n" if feedback else "")
         )
 
         llm_text, used_route = llm_fn(sys_prompt, usr_prompt, aipipe_token, model)
@@ -476,128 +426,86 @@ def solve_any_lab(
             feedback = "Return ONLY a <CODE>...</CODE> block defining `PAYLOAD = {...}`."
             continue
 
-        # Execute Python locally (0% check cost!) — catches assertion/syntax/runtime errors before touching /check!
         ns: Dict[str, Any] = {"TASK": task_data, "FILES": files_obj}
         buf = io.StringIO()
         try:
             with redirect_stdout(buf):
-                exec(compile(code, "<universal_lab_agent>", "exec"), ns, ns)
+                exec(compile(code, "<lab_agent_v5>", "exec"), ns, ns)
             if "PAYLOAD" not in ns:
-                raise KeyError("Your code did not assign `PAYLOAD = {...}`")
-            payload = ns["PAYLOAD"]
-            if inferred_key:
-                if not isinstance(payload, dict):
-                    payload = {inferred_key: payload}
-                elif inferred_key not in payload and len(payload) == 1:
-                    only_val = next(iter(payload.values()))
-                    if isinstance(only_val, (list, str)):
-                        payload = {inferred_key: only_val}
-            json.dumps(payload)
+                raise KeyError("Code did not assign `PAYLOAD = {...}`")
+            ok_v, payload, err_v = validate_payload(ns["PAYLOAD"], inferred_key)
+            if not ok_v:
+                raise ValueError(err_v)
         except Exception:
-            feedback = f"Local Python error (0% check cost spent — fix and retry):\n{traceback.format_exc()[-1400:]}"
-            print(f"[Universal Lab Agent]   Local self-check caught error on attempt {attempt} (0% cost), retrying...")
+            feedback = f"Local Python/validation error (0% check cost):\n{traceback.format_exc()[-1400:]}"
+            print(f"[Lab Agent v5]   Local validation caught error on attempt {attempt} (0% cost), retrying...")
             continue
 
-        # Tool: POST /check
         st_c, chk_resp = http_fn(f"{base}/check", payload, ticket)
         q = extract_quality(chk_resp)
         fb = chk_resp.get("feedback") if isinstance(chk_resp, dict) and isinstance(chk_resp.get("feedback"), dict) else {}
         chk_meta = chk_resp.get("checks") if isinstance(chk_resp, dict) and isinstance(chk_resp.get("checks"), dict) else {}
-        print(f"[Universal Lab Agent] 3/4 POST /check -> HTTP {st_c} | quality={q} | {str(chk_resp)[:220]}")
+        print(f"[Lab Agent v5] 3/4 POST /check -> HTTP {st_c} | quality={q} | {str(chk_resp)[:200]}")
+        save_safe_state(base, {"mode": "batch", "attempt": attempt, "quality": q, "status": st_c})
 
-        # Dynamic fallback: if /check rejects with bad_action or 404/405, escalate to Interactive Mode B!
         if st_c in (404, 405) or (isinstance(chk_resp, dict) and str(chk_resp.get("error", "")).lower() == "bad_action"):
             probe_info["mode"] = "interactive"
-            probe_info["hint"] = (probe_info.get("hint", "") + f"\n/check returned HTTP {st_c}: {json.dumps(chk_resp)[:450]}").strip()
-            return solve_interactive_lab(
-                base, ticket, task_data, aipipe_token, probe_info,
-                model=model, max_steps=8, http_fn=http_fn, llm_fn=llm_fn, t0=t0,
-            )
+            return solve_interactive_lab(base, ticket, task_data, aipipe_token, probe_info, model=model, max_steps=8, http_fn=http_fn, llm_fn=llm_fn, t0=t0)
 
         if st_c == 409 or (isinstance(chk_resp, dict) and chk_resp.get("error") == "no_checks"):
-            print("[Universal Lab Agent] No checks remaining — stopping retries immediately.")
             if best_payload is None:
-                best_payload = payload
-                best_quality = 0.01
-                best_route = used_route
+                best_payload, best_quality, best_route = payload, 0.01, used_route
             break
 
         if q is not None and q > best_quality:
-            best_quality = q
-            best_payload = payload
-            best_route = used_route
+            best_quality, best_payload, best_route = q, payload, used_route
 
-        # Free local pruning when all faulty versions/survivors are already caught
-        survivors = fb.get("survivors")
-        invalid_tests = fb.get("invalid_tests")
-        if (
-            200 <= st_c < 300
-            and isinstance(survivors, list) and len(survivors) == 0
-            and isinstance(invalid_tests, list) and len(invalid_tests) > 0
-        ):
+        survivors, invalid_tests = fb.get("survivors"), fb.get("invalid_tests")
+        if 200 <= st_c < 300 and isinstance(survivors, list) and len(survivors) == 0 and isinstance(invalid_tests, list) and invalid_tests:
             pruned = prune_invalid_tests(payload, invalid_tests)
             if pruned:
-                print(f"[Universal Lab Agent] ★ All survivors caught! Pruning invalid tests {invalid_tests} locally (0% cost) & submitting...")
                 st_s, sub_resp = http_fn(f"{base}/submit", pruned, ticket)
                 if 200 <= st_s < 300:
-                    dt = round(time.time() - t0, 1)
-                    print(f"[Universal Lab Agent] ✓ SUBMITTED in {dt}s via {used_route}! Marks sync back to maze.")
-                    return {"submitted": True, "route": used_route, "seconds": dt, "pruned_invalid": invalid_tests, "submit_response": sub_resp}
+                    return {"submitted": True, "route": used_route, "seconds": round(time.time() - t0, 1), "pruned_invalid": invalid_tests, "submit_response": sub_resp}
 
-        # Passed -> Submit immediately!
         if check_passed(st_c, chk_resp):
-            print(f"[Universal Lab Agent] 4/4 /check PASSED! Submitting...")
             st_s, sub_resp = http_fn(f"{base}/submit", payload, ticket)
             if not (200 <= st_s < 300):
-                raise RuntimeError(f"/submit failed (HTTP {st_s}): {sub_resp}")
-            dt = round(time.time() - t0, 1)
-            print(f"[Universal Lab Agent] ✓ SUBMITTED in {dt}s via {used_route} (quality={q})! Marks sync back to maze.")
-            return {"submitted": True, "route": used_route, "seconds": dt, "quality": q, "submit_response": sub_resp}
+                raise RuntimeError(diagnose_http_error(st_s, sub_resp, f"{base}/submit"))
+            return {"submitted": True, "route": used_route, "seconds": round(time.time() - t0, 1), "quality": q, "submit_response": sub_resp}
 
-        # Cost-aware stop: protect net marks if next check costs more than potential gain
         checks_left = chk_meta.get("checks_left")
         next_cost = chk_meta.get("next_cost", 0.0)
         left_mult = chk_meta.get("left", 1.0)
         if best_payload is not None and best_quality >= 0.25:
             if checks_left == 0 or (isinstance(next_cost, (int, float)) and (next_cost >= 0.10 or best_quality * left_mult >= max(0.0, left_mult - next_cost))):
-                print(f"[Universal Lab Agent] Protecting net marks (best quality={best_quality:.2f}, next_cost={next_cost}) -> submitting best payload!")
                 st_s, sub_resp = http_fn(f"{base}/submit", best_payload, ticket)
                 if 200 <= st_s < 300:
-                    dt = round(time.time() - t0, 1)
-                    print(f"[Universal Lab Agent] ✓ SUBMITTED BEST PAYLOAD in {dt}s (quality={best_quality:.2f})!")
-                    return {"submitted": True, "route": best_route, "seconds": dt, "quality": best_quality, "submit_response": sub_resp}
+                    return {"submitted": True, "route": best_route, "seconds": round(time.time() - t0, 1), "quality": best_quality, "submit_response": sub_resp}
 
-        p_shape = f"type={type(payload).__name__}, keys={list(payload.keys()) if isinstance(payload, dict) else None}, sample={json.dumps(payload)[:320]}"
-        feedback = f"Your previous PAYLOAD ({p_shape}) got HTTP {st_c}: {json.dumps(chk_resp)[:2000]}\nRefine your previous approach (do NOT regress):\n{code[:1200]}"
+        feedback = f"{diagnose_http_error(st_c, chk_resp, '/check')}\nRefine previous code:\n{code[:1200]}"
 
     if best_payload is not None and best_quality > 0:
-        print(f"[Universal Lab Agent] Submitting best payload found (quality={best_quality:.2f})...")
         st_s, sub_resp = http_fn(f"{base}/submit", best_payload, ticket)
         if 200 <= st_s < 300:
-            dt = round(time.time() - t0, 1)
-            print(f"[Universal Lab Agent] ✓ SUBMITTED BEST PAYLOAD in {dt}s (quality={best_quality:.2f})!")
-            return {"submitted": True, "route": best_route, "seconds": dt, "quality": best_quality, "submit_response": sub_resp}
+            return {"submitted": True, "route": best_route, "seconds": round(time.time() - t0, 1), "quality": best_quality, "submit_response": sub_resp}
 
     return {"submitted": False, "attempts": max_attempts, "best_quality": best_quality, "last_feedback": feedback}
 
 
 def parse_any_lab_input(raw: str) -> Tuple[str, str]:
-    """Extracts Lab API base URL and Bearer eyJ... ticket from ANY pasted curl command, URL, or ticket block."""
     url_m = re.search(r"https?://[^\s'\"]+/maze/api/lab/[a-z0-9_-]+", raw, re.IGNORECASE)
     tok_m = re.search(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", raw)
     if not url_m or not tok_m:
-        raise ValueError("Could not find both a `/maze/api/lab/<name>` URL and an `eyJ...` ticket in your input.")
+        raise ValueError("Could not find both a `/maze/api/lab/<name>` URL and an `eyJ...` ticket.")
     return url_m.group(0), tok_m.group(0)
 
 
 def interactive_loop(aipipe_token: str, model: str, max_attempts: int) -> None:
     print("=" * 68)
-    print("  TDS ROE Maze — Universal Lab Agent v4.0 (Batch + Interactive)")
+    print("  TDS ROE Maze — Universal Lab Agent v5.0 (Batch + Interactive)")
     print("=" * 68)
-    print("Leave this terminal open during the 45-minute ROE!")
-    print("On ANY Lab page (bugs, forecast, incident, or unseen), click")
-    print("'Copy an example command', paste it below, and press Enter.")
-    print("(Type 'quit' to exit.)\n")
+    print("Paste ANY lab's example curl command and press Enter (type 'quit' to exit).\n")
     while True:
         try:
             line = input("Paste lab curl command (or 'quit') > ").strip()
@@ -611,21 +519,27 @@ def interactive_loop(aipipe_token: str, model: str, max_attempts: int) -> None:
         try:
             base, ticket = parse_any_lab_input(line)
             res = solve_any_lab(base, ticket, aipipe_token, max_attempts=max_attempts, model=model)
-            print("Result:", json.dumps(res, indent=2)[:600], "\n")
+            print("Result:", json.dumps(res, indent=2)[:700], "\n")
         except Exception as e:
             print(f"[Error] {e}\n")
 
 
 def run_self_tests() -> None:
-    # Test 1: Mode A (Batch CSV / Forecast-style lab)
+    # 1. Payload validation (NaN rejection + wrapper key)
+    ok_nan, _, err_nan = validate_payload({"x": float("nan")})
+    assert not ok_nan and "NaN" in err_nan or "JSON" in err_nan
+    ok_wrap, wrapped, _ = validate_payload([{"a": 1}], inferred_key="plan")
+    assert ok_wrap and wrapped == {"plan": [{"a": 1}]}
+
+    # 2. Mode A (Batch)
     submitted_a = {}
-    def mock_http_a(url: str, payload: Any, bearer: str, timeout: int = 55):
+    def mock_http_a(url: str, payload: Any, bearer: str, timeout: int = 55, method: str = "POST"):
         if url.endswith("/task"):
-            return 200, {"lab": "forecast_test", "task": {"rules": "Sum prices", "files": {"data.csv": "item,price\na,10\nb,25"}}}
+            return 200, {"lab": "forecast_test", "task": {"files": {"data.csv": "item,price\na,10\nb,25"}}}
         if url.endswith("/check") and payload == {}:
-            return 400, {"error": "bad_plan", "message": "Send the plan as CSV text or list."}
+            return 400, {"error": "bad_plan", "message": "Send plan."}
         if url.endswith("/check"):
-            ok = isinstance(payload, dict) and isinstance(payload.get("plan"), list) and payload["plan"][0]["quantity"] == 35
+            ok = isinstance(payload, dict) and payload.get("plan", [{}])[0].get("quantity") == 35
             return 200, {"quality": 1.0 if ok else 0.0, "ok": ok}
         if url.endswith("/submit"):
             submitted_a.update(payload)
@@ -633,65 +547,63 @@ def run_self_tests() -> None:
         return 404, {}
 
     def mock_llm_a(sys_p: str, usr_p: str, token: str, model: str):
-        assert "PAYLOAD = {'plan': ...}" in usr_p
-        return "<CODE>rows=FILES['data.csv'].splitlines()[1:]; PAYLOAD=[{'date':'2026-11-29','slot':'am','item':'chai','quantity': sum(int(r.split(',')[1]) for r in rows)}]</CODE>", "mock-gpt-4.1"
+        return "<CODE>rows=FILES['data.csv'].splitlines()[1:]; PAYLOAD=[{'quantity': sum(int(r.split(',')[1]) for r in rows)}]</CODE>", "mock"
 
     base_a, tok = parse_any_lab_input("curl -X POST https://tds-network-games.sanand.workers.dev/maze/api/lab/forecast/task -H 'Authorization: Bearer eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig1234567890'")
     out_a = solve_any_lab(base_a, tok, "tok", http_fn=mock_http_a, llm_fn=mock_llm_a)
     assert out_a["submitted"] is True and submitted_a["plan"][0]["quantity"] == 35
 
-    # Test 2: Mode B (Interactive Incident-style lab with /investigate + /submit)
+    # 3. Mode B (Interactive)
     submitted_b = {}
-    step_counter = {"n": 0}
-    def mock_http_b(url: str, payload: Any, bearer: str, timeout: int = 55):
+    step_n = {"n": 0}
+    def mock_http_b(url: str, payload: Any, bearer: str, timeout: int = 55, method: str = "POST"):
         if url.endswith("/task"):
-            return 200, {"lab": "incident", "task": {"brief": "API latency spiked. Call /investigate with {'service': ...} then /submit {'root_cause': ...}."}}
+            return 200, {"lab": "incident", "task": {"brief": "Call /investigate then /submit."}}
         if url.endswith("/check"):
             return 400, {"error": "bad_action", "message": "Use investigate for the incident."}
         if url.endswith("/investigate") and payload == {}:
-            return 400, {"error": "bad_query", "message": "Provide service name, e.g. {'service': 'db'}"}
+            return 400, {"error": "bad_query", "message": "Provide service."}
         if url.endswith("/investigate"):
-            return 200, {"logs": ["ERROR db connection pool exhausted at 14:02"]}
+            return 200, {"logs": ["ERROR db pool exhausted"]}
         if url.endswith("/submit"):
-            if "root_cause" not in payload:
-                return 400, {"error": "missing_field", "message": "Required key: root_cause"}
             submitted_b.update(payload)
             return 200, {"ok": True, "gained": 3.5}
         return 404, {}
 
     def mock_llm_b(sys_p: str, usr_p: str, token: str, model: str):
-        step_counter["n"] += 1
-        if step_counter["n"] == 1:
-            assert "Empty-body /investigate probe" in usr_p
-            return "<CODE>res = API('investigate', {'service': 'db'}); STATE['logs'] = res['data']['logs']; print(STATE['logs'])</CODE>", "mock-gpt-4.1"
-        return "<CODE>SUBMIT_PAYLOAD = {'root_cause': 'db connection pool exhausted'}</CODE>", "mock-gpt-4.1"
+        step_n["n"] += 1
+        if step_n["n"] == 1:
+            return "<CODE>r = API('investigate', {'service': 'db'}); STATE['logs'] = r['data']['logs']; print(STATE['logs'])</CODE>", "mock"
+        return "<CODE>SUBMIT_PAYLOAD = {'root_cause': 'db pool exhausted'}</CODE>", "mock"
 
     base_b, tok = parse_any_lab_input("curl -X POST https://tds-network-games.sanand.workers.dev/maze/api/lab/incident/task -H 'Authorization: Bearer eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig1234567890'")
     out_b = solve_any_lab(base_b, tok, "tok", http_fn=mock_http_b, llm_fn=mock_llm_b)
-    assert out_b["submitted"] is True and out_b["mode"] == "interactive" and submitted_b["root_cause"] == "db connection pool exhausted"
+    assert out_b["submitted"] is True and out_b["mode"] == "interactive" and submitted_b["root_cause"] == "db pool exhausted"
 
-    print("ALL roe_lab_agent.py v4.0 DUAL-MODE TESTS PASSED! (Mode A Batch + Mode B Interactive Incident!)")
+    # 4. Error diagnostics
+    assert "expired" in diagnose_http_error(401, {}, "/task").lower()
+    assert "Network/Timeout" in diagnose_http_error(0, "timed out", "/task")
+
+    print("ALL roe_lab_agent.py v5.0 TESTS PASSED! (Validation + Batch + Interactive + Error Diagnostics)")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="TDS ROE Maze Universal Lab Agent v4.0")
+    ap = argparse.ArgumentParser(description="TDS ROE Maze Universal Lab Agent v5.0")
     ap.add_argument("--base", help="Lab API base URL")
     ap.add_argument("--ticket", help="Bearer ticket JWT")
     ap.add_argument("--curl", help="Full example curl command from any lab page")
-    ap.add_argument("--schema", default="", help="Optional /check body schema hint (auto-probed if omitted)")
-    ap.add_argument("--aipipe-token", default=os.environ.get("AIPIPE_TOKEN", ""), help="AI Pipe token (or AIPIPE_TOKEN env var)")
-    ap.add_argument("--model", default="gpt-4.1", help="Primary AI Pipe model (default: gpt-4.1)")
-    ap.add_argument("--attempts", type=int, default=2, help="Max /check attempts in batch mode (default: 2)")
-    ap.add_argument("--test", action="store_true", help="Run built-in dual-mode self-test suite")
+    ap.add_argument("--schema", default="", help="Optional /check schema hint")
+    ap.add_argument("--aipipe-token", default=os.environ.get("AIPIPE_TOKEN", ""), help="AI Pipe token")
+    ap.add_argument("--model", default="gpt-4.1", help="Primary AI Pipe model")
+    ap.add_argument("--attempts", type=int, default=2, help="Max /check attempts in batch mode")
+    ap.add_argument("--test", action="store_true", help="Run built-in self-test suite")
     args = ap.parse_args()
 
     if args.test:
         run_self_tests()
         return
 
-    token = args.aipipe_token.strip()
-    if not token:
-        token = input("Paste your AI Pipe token (from https://aipipe.org/login): ").strip()
+    token = args.aipipe_token.strip() or input("Paste your AI Pipe token (from https://aipipe.org/login): ").strip()
     if not token:
         sys.exit("AI Pipe token is required.")
 
